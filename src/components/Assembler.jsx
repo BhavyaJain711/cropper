@@ -1,7 +1,50 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { parseExtractionZip, mergeManifests, sortEntriesByLabelOrder } from '../utils/zipParser';
 import { generateAssembledPDF } from '../utils/pdfGenerator';
 import { generateAssembledDOCX } from '../utils/docxGenerator';
+import { MARGIN_PRESETS, getEntryLabelKey, isFolderInRange } from '../utils/assemblerLayout';
+
+const ASSEMBLER_OPTIONS_KEY = 'cropper_assembler_options_v1';
+
+const DEFAULT_PDF_OPTIONS = {
+  pageSize: 'a4',
+  marginPreset: 'narrow',
+  margin: 12.7,
+  customMargins: { top: 15, bottom: 15, left: 15, right: 15 },
+  pageBreakPerFolder: false,
+  showHeaders: true,
+  headerFontSize: 12,
+  imageGap: 6,
+  showLabels: true,
+  sizeMode: 'original',
+  imageScale: 100,
+  preventEnlarge: true,
+  labelScales: {},
+  separateLabelsByZip: false,
+  showPageNumbers: true,
+  startPageNumber: 1,
+  pageNumberAlign: 'center',
+  optimizeImages: false
+};
+
+function loadSavedPdfOptions() {
+  try {
+    const raw = localStorage.getItem(ASSEMBLER_OPTIONS_KEY);
+    if (!raw) return DEFAULT_PDF_OPTIONS;
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_PDF_OPTIONS,
+      ...parsed,
+      customMargins: {
+        ...DEFAULT_PDF_OPTIONS.customMargins,
+        ...(parsed.customMargins || {})
+      },
+      labelScales: parsed.labelScales || {}
+    };
+  } catch {
+    return DEFAULT_PDF_OPTIONS;
+  }
+}
 
 export default function Assembler() {
   const [uploadedZips, setUploadedZips] = useState([]); // [{ name, allLabels, entries: [...] }]
@@ -15,22 +58,20 @@ export default function Assembler() {
   const [fromFolder, setFromFolder] = useState('');
   const [toFolder, setToFolder] = useState('');
   
-  // User ordered list of labels
+  // User ordered list of labels & removed labels
   const [labelOrder, setLabelOrder] = useState([]);
+  const [removedLabels, setRemovedLabels] = useState([]);
   
-  // PDF Options state
-  const [pdfOptions, setPdfOptions] = useState({
-    pageSize: 'a4',
-    margin: 15,
-    pageBreakPerFolder: false,
-    showHeaders: true,
-    headerFontSize: 12,
-    imageGap: 6,
-    showLabels: true,
-    sizeMode: 'original',
-    imageScale: 100,
-    separateLabelsByZip: false
-  });
+  // PDF & Word Options state (persisted in localStorage)
+  const [pdfOptions, setPdfOptions] = useState(() => loadSavedPdfOptions());
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ASSEMBLER_OPTIONS_KEY, JSON.stringify(pdfOptions));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [pdfOptions]);
 
   // Merge manifests from all uploaded ZIPs
   const { folders } = useMemo(() => {
@@ -41,42 +82,6 @@ export default function Assembler() {
   const updateUploadedZipsAndLabels = (nextZips) => {
     setUploadedZips(nextZips);
   };
-
-  // Helper to parse unique labels from uploaded ZIPs in combined or separate mode
-  const getUniqueLabels = (zips, separate) => {
-    const labelsSet = new Set();
-    zips.forEach((zip) => {
-      zip.labels.forEach((lbl) => {
-        if (separate) {
-          labelsSet.add(`${lbl} | ${zip.name}`);
-        } else {
-          labelsSet.add(lbl);
-        }
-      });
-    });
-    return Array.from(labelsSet);
-  };
-
-  // Declaratively synchronize labelOrder with uploadedZips and separateLabelsByZip
-  const uniqueLabels = useMemo(
-    () => getUniqueLabels(uploadedZips, pdfOptions.separateLabelsByZip),
-    [uploadedZips, pdfOptions.separateLabelsByZip]
-  );
-  const [prevUniqueKey, setPrevUniqueKey] = useState('');
-  const currentUniqueKey = uniqueLabels.join('|||');
-
-  if (currentUniqueKey !== prevUniqueKey) {
-    setPrevUniqueKey(currentUniqueKey);
-    setLabelOrder((prev) => {
-      const filtered = prev.filter((l) => uniqueLabels.includes(l));
-      uniqueLabels.forEach((l) => {
-        if (!filtered.includes(l)) {
-          filtered.push(l);
-        }
-      });
-      return filtered;
-    });
-  }
 
   // Handle files selection
   const handleZipFiles = async (files) => {
@@ -177,12 +182,16 @@ export default function Assembler() {
   const handleRemoveZip = (index) => {
     const updated = uploadedZips.filter((_, idx) => idx !== index);
     updateUploadedZipsAndLabels(updated);
+    if (updated.length === 0) {
+      setRemovedLabels([]);
+    }
   };
 
   // Clear all uploaded ZIPs
   const handleClearAll = () => {
     if (window.confirm('Clear all uploaded ZIP files?')) {
       updateUploadedZipsAndLabels([]);
+      setRemovedLabels([]);
     }
   };
 
@@ -217,41 +226,6 @@ export default function Assembler() {
     };
   }, [folders]);
 
-  // Helper to test if a folder number/key is within specified range expression
-  const isFolderInRange = (folderKey, rangeStr) => {
-    if (!rangeStr || !rangeStr.trim()) return true;
-
-    const num = parseInt(folderKey, 10);
-    const parts = rangeStr.split(',').map((s) => s.trim()).filter(Boolean);
-
-    for (const part of parts) {
-      if (part.includes('-')) {
-        const rangeParts = part.split('-');
-        const startStr = rangeParts[0].trim();
-        const endStr = rangeParts[1].trim();
-
-        const start = startStr !== '' ? parseInt(startStr, 10) : -Infinity;
-        const end = endStr !== '' ? parseInt(endStr, 10) : Infinity;
-
-        if (!isNaN(num)) {
-          const startNum = isNaN(start) ? -Infinity : start;
-          const endNum = isNaN(end) ? Infinity : end;
-          if (num >= startNum && num <= endNum) return true;
-        } else {
-          if (folderKey >= startStr && folderKey <= endStr) return true;
-        }
-      } else {
-        const singleNum = parseInt(part, 10);
-        if (!isNaN(num) && !isNaN(singleNum)) {
-          if (num === singleNum) return true;
-        } else {
-          if (folderKey === part) return true;
-        }
-      }
-    }
-    return false;
-  };
-
   // Folder keys after applying folderRange filter
   const filteredFolderKeys = useMemo(() => {
     if (!folderRange.trim()) return sortedFolderKeys;
@@ -267,6 +241,77 @@ export default function Assembler() {
     });
     return result;
   }, [folders, filteredFolderKeys, folderRange]);
+
+  // Unique labels derived from the currently filtered folder range
+  const uniqueLabels = useMemo(() => {
+    const labelsSet = new Set();
+    Object.values(filteredFolders).forEach((entries) => {
+      entries.forEach((entry) => {
+        labelsSet.add(getEntryLabelKey(entry, pdfOptions.separateLabelsByZip));
+      });
+    });
+    return Array.from(labelsSet);
+  }, [filteredFolders, pdfOptions.separateLabelsByZip]);
+
+  const activeUniqueLabels = useMemo(
+    () => uniqueLabels.filter((l) => !removedLabels.includes(l)),
+    [uniqueLabels, removedLabels]
+  );
+
+  const removedUniqueLabels = useMemo(
+    () => uniqueLabels.filter((l) => removedLabels.includes(l)),
+    [uniqueLabels, removedLabels]
+  );
+
+  // Synchronize labelOrder with active labels in the current folder range
+  const [prevActiveKey, setPrevActiveKey] = useState('');
+  const currentActiveKey = activeUniqueLabels.join('|||');
+
+  if (currentActiveKey !== prevActiveKey) {
+    setPrevActiveKey(currentActiveKey);
+    setLabelOrder((prev) => {
+      const filtered = prev.filter((l) => activeUniqueLabels.includes(l));
+      activeUniqueLabels.forEach((l) => {
+        if (!filtered.includes(l)) {
+          filtered.push(l);
+        }
+      });
+      return filtered;
+    });
+  }
+
+  const handleRemoveLabel = (labelKey) => {
+    setRemovedLabels((prev) => (prev.includes(labelKey) ? prev : [...prev, labelKey]));
+  };
+
+  const handleRestoreLabel = (labelKey) => {
+    setRemovedLabels((prev) => prev.filter((l) => l !== labelKey));
+  };
+
+  const handleRestoreAllLabels = () => {
+    setRemovedLabels([]);
+  };
+
+  // Folders after excluding removed labels (and dropping folders with 0 remaining items)
+  const assembledFolders = useMemo(() => {
+    if (removedLabels.length === 0) return filteredFolders;
+    const removedSet = new Set(removedLabels);
+    const result = {};
+    filteredFolderKeys.forEach((key) => {
+      const remaining = (filteredFolders[key] || []).filter(
+        (entry) => !removedSet.has(getEntryLabelKey(entry, pdfOptions.separateLabelsByZip))
+      );
+      if (remaining.length > 0) {
+        result[key] = remaining;
+      }
+    });
+    return result;
+  }, [filteredFolders, filteredFolderKeys, removedLabels, pdfOptions.separateLabelsByZip]);
+
+  const assembledFolderKeys = useMemo(
+    () => filteredFolderKeys.filter((key) => Boolean(assembledFolders[key]?.length)),
+    [filteredFolderKeys, assembledFolders]
+  );
 
   // Handlers for From / To / Custom Range inputs
   const updateRangeFromTo = (fromVal, toVal) => {
@@ -309,10 +354,10 @@ export default function Assembler() {
 
   // Generate and download the assembled PDF
   const handleGeneratePDF = async () => {
-    if (filteredFolderKeys.length === 0) return;
+    if (assembledFolderKeys.length === 0) return;
     setIsGenerating(true);
     try {
-      const pdfBlob = await generateAssembledPDF(filteredFolders, labelOrder, pdfOptions);
+      const pdfBlob = await generateAssembledPDF(assembledFolders, labelOrder, pdfOptions);
       const url = URL.createObjectURL(pdfBlob);
       const a = document.createElement('a');
       a.href = url;
@@ -331,10 +376,10 @@ export default function Assembler() {
 
   // Generate and download the assembled Word Document (.docx)
   const handleGenerateDOCX = async () => {
-    if (filteredFolderKeys.length === 0) return;
+    if (assembledFolderKeys.length === 0) return;
     setIsGeneratingDocx(true);
     try {
-      const docxBlob = await generateAssembledDOCX(filteredFolders, labelOrder, pdfOptions);
+      const docxBlob = await generateAssembledDOCX(assembledFolders, labelOrder, pdfOptions);
       const url = URL.createObjectURL(docxBlob);
       const a = document.createElement('a');
       a.href = url;
@@ -439,6 +484,11 @@ export default function Assembler() {
           <div className="section-header">
             <div className="step-num">2</div>
             <h2>Define Label Sequence Order</h2>
+            {folderRange.trim() && (
+              <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--accent-secondary)', background: 'rgba(139, 92, 246, 0.12)', padding: '3px 10px', borderRadius: '12px', marginLeft: '8px' }}>
+                Folders: {folderRange} ({filteredFolderKeys.length})
+              </span>
+            )}
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px', marginBottom: '16px' }}>
             <p className="section-desc" style={{ margin: 0, flex: 1, minWidth: '280px' }}>
@@ -462,7 +512,13 @@ export default function Assembler() {
 
           <div className="label-ordering-container">
             {labelOrder.length === 0 ? (
-              <span className="empty-state-text">No labels found. Upload a ZIP file to discover labels.</span>
+              <span className="empty-state-text">
+                {removedUniqueLabels.length > 0
+                  ? 'All labels in this folder range are removed. Restore a label below to include it.'
+                  : filteredFolderKeys.length === 0
+                    ? 'No folders match the current folder range.'
+                    : 'No labels found. Upload a ZIP file to discover labels.'}
+              </span>
             ) : (
               <div className="label-chips-drag-list">
                 {labelOrder.map((labelKey, idx) => {
@@ -490,9 +546,57 @@ export default function Assembler() {
                         <strong>{labelName}</strong>
                         {zipName && <span className="chip-zip-name"> ({zipName})</span>}
                       </span>
+                      <button
+                        type="button"
+                        className="chip-remove-btn"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveLabel(labelKey);
+                        }}
+                        title={`Remove "${labelName}" from output`}
+                        aria-label={`Remove ${labelName}`}
+                      >
+                        <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                          <line x1="18" y1="6" x2="6" y2="18"/>
+                          <line x1="6" y1="6" x2="18" y2="18"/>
+                        </svg>
+                      </button>
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {removedUniqueLabels.length > 0 && (
+              <div className="removed-labels-bar">
+                <span>Removed labels (click to restore):</span>
+                {removedUniqueLabels.map((labelKey) => {
+                  const parts = labelKey.split(' | ');
+                  const labelName = parts[0];
+                  const zipName = parts[1];
+                  return (
+                    <button
+                      key={labelKey}
+                      type="button"
+                      className="restorable-label-chip"
+                      onClick={() => handleRestoreLabel(labelKey)}
+                      title={`Restore "${labelName}"`}
+                    >
+                      <span>+ {labelName}</span>
+                      {zipName && <span className="chip-zip-name">({zipName})</span>}
+                    </button>
+                  );
+                })}
+                {removedUniqueLabels.length > 1 && (
+                  <button
+                    type="button"
+                    className="restore-all-btn"
+                    onClick={handleRestoreAllLabels}
+                  >
+                    Restore all
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -591,16 +695,81 @@ export default function Assembler() {
               </div>
 
               <div className="settings-form-group">
-                <label htmlFor="pdf-margin">Margins (mm)</label>
-                <input
-                  type="number"
-                  id="pdf-margin"
-                  min="0"
-                  max="50"
-                  value={pdfOptions.margin}
-                  onChange={(e) => setPdfOptions(prev => ({ ...prev, margin: parseInt(e.target.value, 10) || 0 }))}
-                />
+                <label htmlFor="pdf-margin-preset">Page Margins</label>
+                <select
+                  id="pdf-margin-preset"
+                  value={pdfOptions.marginPreset}
+                  onChange={(e) => setPdfOptions(prev => ({ ...prev, marginPreset: e.target.value }))}
+                >
+                  {Object.entries(MARGIN_PRESETS).map(([key, preset]) => (
+                    <option key={key} value={key}>{preset.label}</option>
+                  ))}
+                </select>
               </div>
+
+              {pdfOptions.marginPreset === 'custom' && (
+                <div className="settings-form-group" style={{ marginLeft: '12px', marginTop: '-8px', marginBottom: '16px' }}>
+                  <label>Custom Margins (mm)</label>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                    <div>
+                      <span style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>Top</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="60"
+                        step="0.5"
+                        value={pdfOptions.customMargins?.top ?? 15}
+                        onChange={(e) => setPdfOptions(prev => ({
+                          ...prev,
+                          customMargins: { ...prev.customMargins, top: parseFloat(e.target.value) || 0 }
+                        }))}
+                      />
+                    </div>
+                    <div>
+                      <span style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>Bottom</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="60"
+                        step="0.5"
+                        value={pdfOptions.customMargins?.bottom ?? 15}
+                        onChange={(e) => setPdfOptions(prev => ({
+                          ...prev,
+                          customMargins: { ...prev.customMargins, bottom: parseFloat(e.target.value) || 0 }
+                        }))}
+                      />
+                    </div>
+                    <div>
+                      <span style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>Left</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="60"
+                        step="0.5"
+                        value={pdfOptions.customMargins?.left ?? 15}
+                        onChange={(e) => setPdfOptions(prev => ({
+                          ...prev,
+                          customMargins: { ...prev.customMargins, left: parseFloat(e.target.value) || 0 }
+                        }))}
+                      />
+                    </div>
+                    <div>
+                      <span style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>Right</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="60"
+                        step="0.5"
+                        value={pdfOptions.customMargins?.right ?? 15}
+                        onChange={(e) => setPdfOptions(prev => ({
+                          ...prev,
+                          customMargins: { ...prev.customMargins, right: parseFloat(e.target.value) || 0 }
+                        }))}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="settings-toggle-group">
                 <label className="toggle-switch-container">
@@ -695,18 +864,33 @@ export default function Assembler() {
                   value={pdfOptions.sizeMode}
                   onChange={(e) => setPdfOptions(prev => ({ ...prev, sizeMode: e.target.value }))}
                 >
-                  <option value="original">Original Size (Consistent Fonts)</option>
+                  <option value="original">Original Size (1:1 Consistent Fonts)</option>
                   <option value="fitWidth">Scale to Fit Page Width</option>
                 </select>
               </div>
 
+              <div className="settings-toggle-group">
+                <label className="toggle-switch-container">
+                  <input
+                    type="checkbox"
+                    checked={pdfOptions.preventEnlarge}
+                    onChange={(e) => setPdfOptions(prev => ({ ...prev, preventEnlarge: e.target.checked }))}
+                  />
+                  <span className="toggle-slider"></span>
+                  <div className="toggle-label-details">
+                    <span className="toggle-primary">Do not enlarge small crops</span>
+                    <span className="toggle-secondary">Keep small portions at original size (no upscaling)</span>
+                  </div>
+                </label>
+              </div>
+
               <div className="settings-form-group">
-                <label htmlFor="pdf-image-scale">Image Scaling ({pdfOptions.imageScale}%)</label>
+                <label htmlFor="pdf-image-scale">Global Image Scaling ({pdfOptions.imageScale}%)</label>
                 <input
                   type="range"
                   id="pdf-image-scale"
                   min="10"
-                  max="100"
+                  max="200"
                   step="5"
                   value={pdfOptions.imageScale}
                   onChange={(e) => setPdfOptions(prev => ({ ...prev, imageScale: parseInt(e.target.value, 10) || 100 }))}
@@ -714,10 +898,138 @@ export default function Assembler() {
                 />
               </div>
 
+              {/* Per-Label Width / Scale Overrides */}
+              {labelOrder.length > 0 && (
+                <div className="settings-form-group" style={{ background: 'rgba(139, 92, 246, 0.04)', padding: '12px', borderRadius: '8px', border: '1px solid rgba(139, 92, 246, 0.14)', marginBottom: '16px' }}>
+                  <label style={{ marginBottom: '8px', display: 'block' }}>Per-Label Width / Scale</label>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {labelOrder.map((labelKey) => {
+                      const currentOverride = pdfOptions.labelScales?.[labelKey] || { mode: 'inherit', scale: 100 };
+                      return (
+                        <div key={labelKey} style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '12px', fontWeight: 500, flex: '1 1 90px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={labelKey}>
+                            {labelKey}
+                          </span>
+                          <select
+                            value={currentOverride.mode}
+                            onChange={(e) => {
+                              const nextMode = e.target.value;
+                              setPdfOptions(prev => ({
+                                ...prev,
+                                labelScales: {
+                                  ...(prev.labelScales || {}),
+                                  [labelKey]: {
+                                    mode: nextMode,
+                                    scale: currentOverride.scale || 100
+                                  }
+                                }
+                              }));
+                            }}
+                            style={{ flex: '0 0 auto', width: '108px', padding: '4px 6px', fontSize: '12px' }}
+                          >
+                            <option value="inherit">Default</option>
+                            <option value="custom">Custom %</option>
+                            <option value="fitWidth">Fit Width</option>
+                          </select>
+                          {currentOverride.mode === 'custom' && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
+                              <input
+                                type="number"
+                                min="25"
+                                max="300"
+                                step="5"
+                                value={currentOverride.scale ?? 100}
+                                onChange={(e) => {
+                                  const val = Math.max(25, Math.min(300, parseInt(e.target.value, 10) || 100));
+                                  setPdfOptions(prev => ({
+                                    ...prev,
+                                    labelScales: {
+                                      ...(prev.labelScales || {}),
+                                      [labelKey]: {
+                                        mode: 'custom',
+                                        scale: val
+                                      }
+                                    }
+                                  }));
+                                }}
+                                style={{ width: '58px', padding: '4px 6px', fontSize: '12px' }}
+                              />
+                              <span style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>%</span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Page Numbers */}
+              <div className="settings-toggle-group">
+                <label className="toggle-switch-container">
+                  <input
+                    type="checkbox"
+                    checked={pdfOptions.showPageNumbers}
+                    onChange={(e) => setPdfOptions(prev => ({ ...prev, showPageNumbers: e.target.checked }))}
+                  />
+                  <span className="toggle-slider"></span>
+                  <div className="toggle-label-details">
+                    <span className="toggle-primary">Show page numbers</span>
+                    <span className="toggle-secondary">Plain page number in footer</span>
+                  </div>
+                </label>
+              </div>
+
+              {pdfOptions.showPageNumbers && (
+                <div className="settings-form-group" style={{ marginLeft: '12px', marginTop: '-8px', marginBottom: '16px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <div>
+                    <label htmlFor="pdf-start-page">Start Number</label>
+                    <input
+                      type="number"
+                      id="pdf-start-page"
+                      min="0"
+                      value={pdfOptions.startPageNumber}
+                      onChange={(e) => {
+                        const parsed = parseInt(e.target.value, 10);
+                        setPdfOptions(prev => ({ ...prev, startPageNumber: Number.isNaN(parsed) ? 1 : Math.max(0, parsed) }));
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="pdf-page-align">Alignment</label>
+                    <select
+                      id="pdf-page-align"
+                      value={pdfOptions.pageNumberAlign}
+                      onChange={(e) => setPdfOptions(prev => ({ ...prev, pageNumberAlign: e.target.value }))}
+                    >
+                      <option value="left">Left</option>
+                      <option value="center">Center</option>
+                      <option value="right">Right</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {/* Image Optimization (PDF & Word) */}
+              <div className="settings-toggle-group">
+                <label className="toggle-switch-container">
+                  <input
+                    type="checkbox"
+                    checked={pdfOptions.optimizeImages}
+                    onChange={(e) => setPdfOptions(prev => ({ ...prev, optimizeImages: e.target.checked }))}
+                  />
+                  <span className="toggle-slider"></span>
+                  <div className="toggle-label-details">
+                    <span className="toggle-primary">Optimize file size (JPEG)</span>
+                    <span className="toggle-secondary">Compress crops to JPEG in PDF &amp; Word</span>
+                  </div>
+                </label>
+              </div>
+
               <div className="action-buttons-group" style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '16px' }}>
                 <button
                   className="btn-primary btn-lg btn-full-width"
-                  disabled={filteredFolderKeys.length === 0 || isGenerating || isGeneratingDocx}
+                  disabled={assembledFolderKeys.length === 0 || isGenerating || isGeneratingDocx}
                   onClick={handleGeneratePDF}
                 >
                   {isGenerating ? (
@@ -737,7 +1049,7 @@ export default function Assembler() {
 
                 <button
                   className="btn-secondary btn-lg btn-full-width btn-export-docx"
-                  disabled={filteredFolderKeys.length === 0 || isGenerating || isGeneratingDocx}
+                  disabled={assembledFolderKeys.length === 0 || isGenerating || isGeneratingDocx}
                   onClick={handleGenerateDOCX}
                   style={{
                     background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
@@ -747,8 +1059,8 @@ export default function Assembler() {
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    cursor: (filteredFolderKeys.length === 0 || isGenerating || isGeneratingDocx) ? 'not-allowed' : 'pointer',
-                    opacity: (filteredFolderKeys.length === 0 || isGenerating || isGeneratingDocx) ? 0.5 : 1
+                    cursor: (assembledFolderKeys.length === 0 || isGenerating || isGeneratingDocx) ? 'not-allowed' : 'pointer',
+                    opacity: (assembledFolderKeys.length === 0 || isGenerating || isGeneratingDocx) ? 0.5 : 1
                   }}
                 >
                   {isGeneratingDocx ? (
@@ -776,8 +1088,8 @@ export default function Assembler() {
             <div className="preview-display-panel">
               <div className="preview-panel-header">
                 <h3>
-                  Assembled Folders Preview ({filteredFolderKeys.length}
-                  {sortedFolderKeys.length !== filteredFolderKeys.length ? ` of ${sortedFolderKeys.length}` : ''})
+                  Assembled Folders Preview ({assembledFolderKeys.length}
+                  {sortedFolderKeys.length !== assembledFolderKeys.length ? ` of ${sortedFolderKeys.length}` : ''})
                 </h3>
                 <span className="preview-count-meta">
                   {folderRange.trim() ? `Filtered by range "${folderRange}"` : 'Sorted numerically'}
@@ -785,17 +1097,19 @@ export default function Assembler() {
               </div>
 
               <div className="preview-rows-container">
-                {filteredFolderKeys.length === 0 ? (
+                {assembledFolderKeys.length === 0 ? (
                   <div className="empty-preview-state" style={{ padding: '40px 20px', textAlign: 'center', color: 'var(--text-tertiary)' }}>
                     <span>
                       {sortedFolderKeys.length === 0
                         ? 'No preview available. Upload zip archives above.'
-                        : `No folders match the range filter "${folderRange}".`}
+                        : filteredFolderKeys.length === 0
+                          ? `No folders match the range filter "${folderRange}".`
+                          : 'All labels in the selected folders are removed. Restore at least one label above.'}
                     </span>
                   </div>
                 ) : (
-                  filteredFolderKeys.map((folderNum) => {
-                    const rawEntries = folders[folderNum] || [];
+                  assembledFolderKeys.map((folderNum) => {
+                    const rawEntries = assembledFolders[folderNum] || [];
                     const sortedEntries = sortEntriesByLabelOrder(rawEntries, labelOrder, pdfOptions.separateLabelsByZip);
 
                     return (

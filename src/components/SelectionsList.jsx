@@ -1,5 +1,7 @@
 import { useState, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { compareEntriesByPageAndY } from '../utils/zipParser';
+import { isFolderInRange } from '../utils/assemblerLayout';
 
 function EditableText({ initialText, onSave }) {
   const [text, setText] = useState(initialText || '');
@@ -89,6 +91,11 @@ export default function SelectionsList({
 }) {
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState('selections');
+  const [exportModalSession, setExportModalSession] = useState(null);
+  const [exportMode, setExportMode] = useState('all'); // 'all' | 'range'
+  const [exportFromFolder, setExportFromFolder] = useState('');
+  const [exportToFolder, setExportToFolder] = useState('');
+  const [exportRangeText, setExportRangeText] = useState('');
 
   const handleSwitchTab = (tab) => {
     setActiveTab(tab);
@@ -128,15 +135,99 @@ export default function SelectionsList({
 
   const handleExportIndividualSession = (e, sessionFileName, sessionData) => {
     e.stopPropagation();
-    const blob = new Blob([JSON.stringify({ [sessionFileName]: sessionData }, null, 2)], { type: 'application/json' });
+    setExportModalSession({ fileName: sessionFileName, data: sessionData });
+    setExportMode('all');
+    setExportFromFolder('');
+    setExportToFolder('');
+    setExportRangeText('');
+  };
+
+  const exportSessionStats = useMemo(() => {
+    const list = exportModalSession?.data?.selections || [];
+    let min = Infinity;
+    let max = -Infinity;
+    list.forEach((s) => {
+      const n = parseInt(s.number ?? 0, 10);
+      if (!isNaN(n)) {
+        if (n < min) min = n;
+        if (n > max) max = n;
+      }
+    });
+    return {
+      total: list.length,
+      minFolder: min !== Infinity ? min : null,
+      maxFolder: max !== -Infinity ? max : null
+    };
+  }, [exportModalSession]);
+
+  const matchingExportSelections = useMemo(() => {
+    const list = exportModalSession?.data?.selections || [];
+    if (exportMode === 'all') return list;
+    if (!exportRangeText.trim()) return [];
+    return list.filter((s) => isFolderInRange(s.number ?? 0, exportRangeText));
+  }, [exportModalSession, exportMode, exportRangeText]);
+
+  const updateExportRangeFromTo = (fromVal, toVal) => {
+    if (fromVal !== '' || toVal !== '') {
+      setExportRangeText(`${fromVal}-${toVal}`);
+    } else {
+      setExportRangeText('');
+    }
+  };
+
+  const handleExportFromChange = (e) => {
+    const val = e.target.value;
+    setExportFromFolder(val);
+    updateExportRangeFromTo(val, exportToFolder);
+  };
+
+  const handleExportToChange = (e) => {
+    const val = e.target.value;
+    setExportToFolder(val);
+    updateExportRangeFromTo(exportFromFolder, val);
+  };
+
+  const handleExportRangeTextChange = (e) => {
+    const val = e.target.value;
+    setExportRangeText(val);
+    if (val.includes('-') && !val.includes(',')) {
+      const [f, t] = val.split('-').map((s) => s.trim());
+      setExportFromFolder(f || '');
+      setExportToFolder(t || '');
+    } else {
+      setExportFromFolder('');
+      setExportToFolder('');
+    }
+  };
+
+  const handleConfirmExportSession = () => {
+    if (!exportModalSession) return;
+    const { fileName: sessionFileName, data: sessionData } = exportModalSession;
+    const baseName = sessionFileName.replace(/\.[^/.]+$/, '');
+    const payloadData =
+      exportMode === 'all'
+        ? sessionData
+        : { ...sessionData, selections: matchingExportSelections };
+
+    const blob = new Blob([JSON.stringify({ [sessionFileName]: payloadData }, null, 2)], {
+      type: 'application/json'
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cropper_session_${sessionFileName.replace(/\.[^/.]+$/, "")}.json`;
+
+    if (exportMode === 'range' && exportRangeText.trim()) {
+      const safeRange = exportRangeText.trim().replace(/[^a-zA-Z0-9-]+/g, '_');
+      a.download = `cropper_session_${baseName}_folders_${safeRange}.json`;
+    } else {
+      a.download = `cropper_session_${baseName}.json`;
+    }
+
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    setExportModalSession(null);
   };
 
   const savedSessionsKeys = Object.keys(savedSessionsList).sort((a, b) => {
@@ -422,6 +513,134 @@ export default function SelectionsList({
           </>
         )}
       </div>
+
+      {exportModalSession &&
+        createPortal(
+          <div className="help-modal-overlay" onClick={() => setExportModalSession(null)}>
+            <div
+              className="help-modal-content session-export-modal"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                className="help-close-btn"
+                onClick={() => setExportModalSession(null)}
+                aria-label="Close export dialog"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18"/>
+                  <line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+
+              <div>
+                <h3 style={{ margin: 0 }}>Download Session JSON</h3>
+                <p className="session-export-subtitle">{exportModalSession.fileName}</p>
+              </div>
+
+              <div className="session-export-stats">
+                <span>{exportSessionStats.total} extraction(s)</span>
+                {exportSessionStats.minFolder !== null && (
+                  <span>
+                    Folders: {exportSessionStats.minFolder} – {exportSessionStats.maxFolder}
+                  </span>
+                )}
+              </div>
+
+              <div className="session-export-modes">
+                <button
+                  type="button"
+                  className={`session-export-mode-card ${exportMode === 'all' ? 'active' : ''}`}
+                  onClick={() => setExportMode('all')}
+                >
+                  <strong>Download All</strong>
+                  <span>All {exportSessionStats.total} extraction(s)</span>
+                </button>
+                <button
+                  type="button"
+                  className={`session-export-mode-card ${exportMode === 'range' ? 'active' : ''}`}
+                  onClick={() => setExportMode('range')}
+                >
+                  <strong>Folder Range</strong>
+                  <span>Filter by folder number</span>
+                </button>
+              </div>
+
+              {exportMode === 'range' && (
+                <div className="session-export-range-box">
+                  <div className="session-export-range-row">
+                    <div className="session-export-field">
+                      <label htmlFor="session-export-from">From Folder</label>
+                      <input
+                        id="session-export-from"
+                        type="number"
+                        min="0"
+                        placeholder={exportSessionStats.minFolder !== null ? String(exportSessionStats.minFolder) : 'Min'}
+                        value={exportFromFolder}
+                        onChange={handleExportFromChange}
+                      />
+                    </div>
+                    <div className="session-export-field">
+                      <label htmlFor="session-export-to">To Folder</label>
+                      <input
+                        id="session-export-to"
+                        type="number"
+                        min="0"
+                        placeholder={exportSessionStats.maxFolder !== null ? String(exportSessionStats.maxFolder) : 'Max'}
+                        value={exportToFolder}
+                        onChange={handleExportToChange}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="session-export-field">
+                    <label htmlFor="session-export-range-expr">Or Range Expression</label>
+                    <input
+                      id="session-export-range-expr"
+                      type="text"
+                      placeholder="e.g. 1-20, 25, 30-40"
+                      value={exportRangeText}
+                      onChange={handleExportRangeTextChange}
+                    />
+                  </div>
+
+                  <div
+                    className={`session-export-match-info ${
+                      exportRangeText.trim() && matchingExportSelections.length === 0 ? 'empty' : ''
+                    }`}
+                  >
+                    {!exportRangeText.trim()
+                      ? 'Enter a folder range above to filter selections.'
+                      : `${matchingExportSelections.length} of ${exportSessionStats.total} extraction(s) match`}
+                  </div>
+                </div>
+              )}
+
+              <div className="session-export-actions">
+                <button
+                  type="button"
+                  className="session-export-cancel-btn"
+                  onClick={() => setExportModalSession(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="session-export-download-btn"
+                  disabled={
+                    exportMode === 'range' &&
+                    (!exportRangeText.trim() || matchingExportSelections.length === 0)
+                  }
+                  onClick={handleConfirmExportSession}
+                >
+                  {exportMode === 'all'
+                    ? `Download All (${exportSessionStats.total})`
+                    : `Download Range (${matchingExportSelections.length})`}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

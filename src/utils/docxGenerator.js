@@ -1,28 +1,33 @@
-import { Document, Packer, Paragraph, TextRun, ImageRun, PageBreak, AlignmentType, BorderStyle } from 'docx';
+import {
+  Document,
+  Packer,
+  Paragraph,
+  TextRun,
+  ImageRun,
+  PageBreak,
+  AlignmentType,
+  BorderStyle,
+  Footer,
+  PageNumber,
+  NumberFormat
+} from 'docx';
 import { saveAs } from 'file-saver';
 import { sortEntriesByLabelOrder, compareEntriesByPageAndY } from './zipParser';
-
-/**
- * Loads image dimensions from a Data URL or Blob URL.
- * @param {string} dataUrl 
- * @returns {Promise<{width: number, height: number}>}
- */
-function getImageDimensions(dataUrl) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      resolve({ width: img.naturalWidth || 500, height: img.naturalHeight || 200 });
-    };
-    img.onerror = () => {
-      resolve({ width: 500, height: 200 }); // fallback
-    };
-    img.src = dataUrl;
-  });
-}
+import {
+  MM_TO_PX_96,
+  MM_TO_TWIPS,
+  PAGE_SIZES_MM,
+  resolveMargins,
+  sortFolderNumbers,
+  getEntryLabelKey,
+  computeEntryDimensionsMm,
+  loadImageDimensions,
+  prepareImageForExport
+} from './assemblerLayout';
 
 /**
  * Converts a Data URL (base64) string to a Uint8Array for docx ImageRun.
- * @param {string} dataUrl 
+ * @param {string} dataUrl
  * @returns {Uint8Array}
  */
 function dataUrlToUint8Array(dataUrl) {
@@ -40,7 +45,7 @@ function dataUrlToUint8Array(dataUrl) {
 
 /**
  * Converts a Blob to a Uint8Array for docx ImageRun.
- * @param {Blob} blob 
+ * @param {Blob} blob
  * @returns {Promise<Uint8Array>}
  */
 async function blobToUint8Array(blob) {
@@ -59,7 +64,6 @@ async function blobToUint8Array(blob) {
 export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
   const {
     pageSize = 'a4',
-    margin = 15, // in mm
     pageBreakPerFolder = false,
     showHeaders = true,
     headerFontSize = 12,
@@ -67,32 +71,26 @@ export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
     showLabels = true,
     sizeMode = 'original',
     imageScale = 100,
-    separateLabelsByZip = false
+    preventEnlarge = true,
+    labelScales = {},
+    separateLabelsByZip = false,
+    showPageNumbers = true,
+    startPageNumber = 1,
+    pageNumberAlign = 'center',
+    optimizeImages = false
   } = options;
 
-  // Convert mm to twips for docx page setup (1 mm = 56.7 twips)
-  const mmToTwips = 56.7;
-  const marginTwips = Math.round(margin * mmToTwips);
+  const margins = resolveMargins(options);
+  const dimMm = PAGE_SIZES_MM[pageSize] || PAGE_SIZES_MM.a4;
 
-  const pageDimensions = {
-    a4: { width: 11906, height: 16838, contentWidthPx: 600 },
-    letter: { width: 12240, height: 15840, contentWidthPx: 620 },
-    legal: { width: 12240, height: 20160, contentWidthPx: 620 }
-  };
+  const pageWidthTwips = Math.round(dimMm.width * MM_TO_TWIPS);
+  const pageHeightTwips = Math.round(dimMm.height * MM_TO_TWIPS);
 
-  const dim = pageDimensions[pageSize] || pageDimensions.a4;
-  const maxContentWidthPx = dim.contentWidthPx;
+  const contentWidthMm = dimMm.width - margins.left - margins.right;
+  const labelOffsetMm = showLabels ? 6 : 0;
+  const maxAvailableHeightMm = dimMm.height - margins.top - margins.bottom - labelOffsetMm;
 
-  // Sort folder numbers numerically
-  const folderNums = Object.keys(folders).sort((a, b) => {
-    const numA = parseInt(a, 10);
-    const numB = parseInt(b, 10);
-    if (!isNaN(numA) && !isNaN(numB)) {
-      return numA - numB;
-    }
-    return a.localeCompare(b);
-  });
-
+  const folderNums = sortFolderNumbers(Object.keys(folders));
   const children = [];
   let isFirstFolder = true;
 
@@ -108,7 +106,6 @@ export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
         })
       );
     } else if (!isFirstFolder && !pageBreakPerFolder) {
-      // Visual spacing between folders
       children.push(
         new Paragraph({
           spacing: { before: 240, after: 120 }
@@ -118,15 +115,16 @@ export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
 
     isFirstFolder = false;
 
-    // Folder Header
+    // Folder Header (keepNext prevents orphan header at bottom of page)
     if (showHeaders) {
       children.push(
         new Paragraph({
+          keepNext: true,
           children: [
             new TextRun({
               text: `Folder: ${folderNum}`,
               bold: true,
-              size: Math.round(headerFontSize * 2), // docx size is in half-points
+              size: Math.round(headerFontSize * 2),
               color: '8B5CF6'
             })
           ],
@@ -147,15 +145,18 @@ export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
     for (const entry of sortedEntries) {
       if (!entry.imageDataUrl) continue;
 
-      // Label Tag
+      const hasText = Boolean(entry.text && entry.text.trim());
+
+      // Label Tag (keepNext keeps label attached to its image)
       if (showLabels && entry.label) {
         children.push(
           new Paragraph({
+            keepNext: true,
             children: [
               new TextRun({
                 text: `[${entry.label.toUpperCase()}]`,
                 color: '6B7280',
-                size: 18, // 9pt
+                size: 18,
                 bold: true
               })
             ],
@@ -164,43 +165,38 @@ export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
         );
       }
 
-      // Calculate Image Dimensions
-      const dims = await getImageDimensions(entry.imageDataUrl);
-      let baseWidth = dims.width * 0.75; // 96 dpi base px
-      let baseHeight = dims.height * 0.75;
+      // Calculate exact physical dimensions matching PDF 1:1, then convert mm -> 96 DPI px
+      const dims = await loadImageDimensions(entry.imageDataUrl);
+      const labelKey = getEntryLabelKey(entry, separateLabelsByZip);
+      const { widthMm, heightMm } = computeEntryDimensionsMm({
+        dims,
+        contentWidthMm,
+        maxAvailableHeightMm,
+        sizeMode,
+        imageScale,
+        preventEnlarge,
+        labelKey,
+        labelScales
+      });
 
-      if (sizeMode === 'fitWidth') {
-        baseWidth = maxContentWidthPx;
-        baseHeight = (dims.height / dims.width) * maxContentWidthPx;
-      }
+      const imgWidthPx = Math.max(1, Math.round(widthMm * MM_TO_PX_96));
+      const imgHeightPx = Math.max(1, Math.round(heightMm * MM_TO_PX_96));
 
-      // Apply image scaling
-      let imgWidth = baseWidth * (imageScale / 100);
-      let imgHeight = baseHeight * (imageScale / 100);
-
-      // Constrain max width to fit page
-      if (imgWidth > maxContentWidthPx) {
-        const ratio = imgWidth / imgHeight;
-        imgWidth = maxContentWidthPx;
-        imgHeight = maxContentWidthPx / ratio;
-      }
-
-      const uint8Data = dataUrlToUint8Array(entry.imageDataUrl);
-      const imageType = entry.imageDataUrl.includes('image/jpeg') || entry.imageDataUrl.includes('image/jpg') ? 'jpg' : 'png';
-
-      // Gap spacing in twips
-      const afterSpacing = Math.round(imageGap * 56.7);
+      const prepared = await prepareImageForExport(entry.imageDataUrl, optimizeImages);
+      const uint8Data = dataUrlToUint8Array(prepared.dataUrl);
+      const afterSpacing = Math.round(imageGap * MM_TO_TWIPS);
 
       children.push(
         new Paragraph({
+          keepNext: hasText,
           children: [
             new ImageRun({
               data: uint8Data,
               transformation: {
-                width: Math.round(imgWidth),
-                height: Math.round(imgHeight)
+                width: imgWidthPx,
+                height: imgHeightPx
               },
-              type: imageType
+              type: prepared.docxType
             })
           ],
           spacing: { before: 40, after: afterSpacing },
@@ -208,14 +204,13 @@ export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
         })
       );
 
-      // If entry contains text notes or extracted OCR text, add it as editable text paragraph
-      if (entry.text && entry.text.trim()) {
+      if (hasText) {
         children.push(
           new Paragraph({
             children: [
               new TextRun({
                 text: entry.text.trim(),
-                size: 20, // 10pt
+                size: 20,
                 color: '1F2937'
               })
             ],
@@ -226,26 +221,61 @@ export async function generateAssembledDOCX(folders, labelOrder, options = {}) {
     }
   }
 
-  const doc = new Document({
-    sections: [
-      {
-        properties: {
-          page: {
-            size: {
-              width: dim.width,
-              height: dim.height
-            },
-            margin: {
-              top: marginTwips,
-              bottom: marginTwips,
-              left: marginTwips,
-              right: marginTwips
-            }
-          }
+  // Configure plain page number footer if enabled
+  const startNum = Number.isFinite(Number(startPageNumber)) ? Math.max(0, Math.floor(Number(startPageNumber))) : 1;
+  const alignmentMap = {
+    left: AlignmentType.LEFT,
+    center: AlignmentType.CENTER,
+    right: AlignmentType.RIGHT
+  };
+
+  const sectionConfig = {
+    properties: {
+      page: {
+        size: {
+          width: pageWidthTwips,
+          height: pageHeightTwips
         },
-        children
+        margin: {
+          top: Math.round(margins.top * MM_TO_TWIPS),
+          bottom: Math.round(margins.bottom * MM_TO_TWIPS),
+          left: Math.round(margins.left * MM_TO_TWIPS),
+          right: Math.round(margins.right * MM_TO_TWIPS)
+        },
+        ...(showPageNumbers
+          ? {
+              pageNumbers: {
+                start: startNum,
+                formatType: NumberFormat.DECIMAL
+              }
+            }
+          : {})
       }
-    ]
+    },
+    children
+  };
+
+  if (showPageNumbers) {
+    sectionConfig.footers = {
+      default: new Footer({
+        children: [
+          new Paragraph({
+            alignment: alignmentMap[pageNumberAlign] || AlignmentType.CENTER,
+            children: [
+              new TextRun({
+                children: [PageNumber.CURRENT],
+                size: 18,
+                color: '65677E'
+              })
+            ]
+          })
+        ]
+      })
+    };
+  }
+
+  const doc = new Document({
+    sections: [sectionConfig]
   });
 
   return await Packer.toBlob(doc);
@@ -261,7 +291,6 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
     throw new Error('No selections to export');
   }
 
-  // Group selections by folder number
   const grouped = {};
   for (const sel of selections) {
     const num = String(sel.number || 0).trim() || '0';
@@ -269,12 +298,11 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
     grouped[num].push(sel);
   }
 
-  const sortedFolderNums = Object.keys(grouped).sort((a, b) => {
-    const numA = parseInt(a, 10);
-    const numB = parseInt(b, 10);
-    if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-    return a.localeCompare(b);
-  });
+  const sortedFolderNums = sortFolderNumbers(Object.keys(grouped));
+  const margins = resolveMargins({ marginPreset: 'narrow' });
+  const dimMm = PAGE_SIZES_MM.a4;
+  const contentWidthMm = dimMm.width - margins.left - margins.right;
+  const maxAvailableHeightMm = dimMm.height - margins.top - margins.bottom - 6;
 
   const children = [];
   let isFirstFolder = true;
@@ -291,14 +319,14 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
     }
     isFirstFolder = false;
 
-    // Folder Header
     children.push(
       new Paragraph({
+        keepNext: true,
         children: [
           new TextRun({
             text: `Folder: ${folderNum}`,
             bold: true,
-            size: 28, // 14pt
+            size: 28,
             color: '8B5CF6'
           })
         ],
@@ -315,15 +343,15 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
     );
 
     for (const item of folderItems) {
-      // Label Tag
       if (item.label) {
         children.push(
           new Paragraph({
+            keepNext: true,
             children: [
               new TextRun({
                 text: `[${item.label.toUpperCase()}]`,
                 color: '6B7280',
-                size: 18, // 9pt
+                size: 18,
                 bold: true
               })
             ],
@@ -332,30 +360,28 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
         );
       }
 
-      // Image
       if (item.imageBlob || item.imageDataUrl) {
         let uint8Data;
         let dims = { width: 500, height: 200 };
 
         if (item.imageDataUrl) {
-          dims = await getImageDimensions(item.imageDataUrl);
+          dims = await loadImageDimensions(item.imageDataUrl);
           uint8Data = dataUrlToUint8Array(item.imageDataUrl);
         } else if (item.imageBlob) {
           const objectUrl = URL.createObjectURL(item.imageBlob);
-          dims = await getImageDimensions(objectUrl);
+          dims = await loadImageDimensions(objectUrl);
           URL.revokeObjectURL(objectUrl);
           uint8Data = await blobToUint8Array(item.imageBlob);
         }
 
-        let baseWidth = dims.width * 0.75;
-        let baseHeight = dims.height * 0.75;
-        const maxContentWidthPx = 600;
-
-        if (baseWidth > maxContentWidthPx) {
-          const ratio = baseWidth / baseHeight;
-          baseWidth = maxContentWidthPx;
-          baseHeight = maxContentWidthPx / ratio;
-        }
+        const { widthMm, heightMm } = computeEntryDimensionsMm({
+          dims,
+          contentWidthMm,
+          maxAvailableHeightMm,
+          sizeMode: 'original',
+          imageScale: 100,
+          preventEnlarge: true
+        });
 
         children.push(
           new Paragraph({
@@ -363,8 +389,8 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
               new ImageRun({
                 data: uint8Data,
                 transformation: {
-                  width: Math.round(baseWidth),
-                  height: Math.round(baseHeight)
+                  width: Math.max(1, Math.round(widthMm * MM_TO_PX_96)),
+                  height: Math.max(1, Math.round(heightMm * MM_TO_PX_96))
                 },
                 type: 'png'
               })
@@ -375,14 +401,13 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
         );
       }
 
-      // Extracted text
       if (item.text && item.text.trim()) {
         children.push(
           new Paragraph({
             children: [
               new TextRun({
                 text: item.text.trim(),
-                size: 20, // 10pt
+                size: 20,
                 color: '1F2937'
               })
             ],
@@ -398,8 +423,16 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
       {
         properties: {
           page: {
-            size: { width: 11906, height: 16838 }, // A4
-            margin: { top: 850, bottom: 850, left: 850, right: 850 }
+            size: {
+              width: Math.round(dimMm.width * MM_TO_TWIPS),
+              height: Math.round(dimMm.height * MM_TO_TWIPS)
+            },
+            margin: {
+              top: Math.round(margins.top * MM_TO_TWIPS),
+              bottom: Math.round(margins.bottom * MM_TO_TWIPS),
+              left: Math.round(margins.left * MM_TO_TWIPS),
+              right: Math.round(margins.right * MM_TO_TWIPS)
+            }
           }
         },
         children
@@ -408,6 +441,6 @@ export async function exportSelectionsDOCX(selections, pdfName = 'selections') {
   });
 
   const blob = await Packer.toBlob(doc);
-  const cleanPdfName = pdfName.replace(/\.[^/.]+$/, "");
+  const cleanPdfName = pdfName.replace(/\.[^/.]+$/, '');
   saveAs(blob, `${cleanPdfName}_assembled.docx`);
 }

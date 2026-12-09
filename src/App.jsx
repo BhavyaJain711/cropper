@@ -5,6 +5,7 @@ import PDFViewer from './components/PDFViewer';
 import SelectionsList from './components/SelectionsList';
 import HelpModal from './components/HelpModal';
 import Assembler from './components/Assembler';
+import Combiner from './components/Combiner';
 import SelectionContextMenu from './components/SelectionContextMenu';
 import Toast from './components/Toast';
 import { loadPDF, extractTextInRegion, cropCanvasRegion } from './utils/pdfUtils';
@@ -75,6 +76,8 @@ function getInitialLabelOptions() {
 export default function App() {
   const location = useLocation();
   const isAssembler = location.pathname === '/assembler';
+  const isCombiner = location.pathname === '/combiner';
+  const isCropper = !isAssembler && !isCombiner;
 
   const pdfDocState = useState(null);
   const [pdfDoc, setPdfDoc] = pdfDocState;
@@ -246,7 +249,7 @@ export default function App() {
   // Global keyboard listeners for Arrows and Undo/Redo
   useEffect(() => {
     const handleGlobalKeyDown = (e) => {
-      if (isAssembler) return;
+      if (!isCropper) return;
 
       const activeEl = document.activeElement;
       const isEditable = activeEl && (
@@ -332,7 +335,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [pageCount, currentLabel, labelOptions, historyPointer, history, handleUndo, handleRedo, setCurrentNumber, isAssembler]);
+  }, [pageCount, currentLabel, labelOptions, historyPointer, history, handleUndo, handleRedo, setCurrentNumber, isCropper]);
 
 
   // File loading handler
@@ -710,11 +713,14 @@ export default function App() {
           <span className="app-tag">PDF Area Extractor</span>
         </div>
         <nav className="header-nav">
-          <Link to="/" className={`nav-link ${!isAssembler ? 'active' : ''}`}>
+          <Link to="/" className={`nav-link ${isCropper ? 'active' : ''}`}>
             Cropper
           </Link>
           <Link to="/assembler" className={`nav-link ${isAssembler ? 'active' : ''}`}>
             Assembler
+          </Link>
+          <Link to="/combiner" className={`nav-link ${isCombiner ? 'active' : ''}`}>
+            Combiner
           </Link>
         </nav>
       </header>
@@ -798,6 +804,10 @@ export default function App() {
         
         <Route path="/assembler" element={
           <Assembler />
+        } />
+
+        <Route path="/combiner" element={
+          <Combiner onSessionsUpdated={refreshSavedSessions} />
         } />
       </Routes>
 
